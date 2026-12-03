@@ -765,6 +765,19 @@ class index_dense_gt {
     add_result_t add(vector_key_t key, f32_t const* vector, std::size_t thread = any_thread(), bool copy_vector = true) { return add_(key, vector, thread, copy_vector, casts_.from.f32); }
     add_result_t add(vector_key_t key, f64_t const* vector, std::size_t thread = any_thread(), bool copy_vector = true) { return add_(key, vector, thread, copy_vector, casts_.from.f64); }
 
+    /// The number of vectors to pass to the next `add_batch_deterministic` call, see `index_gt::deterministic_batch_size`.
+    std::size_t deterministic_batch_size() const { return index_t::deterministic_batch_size(size()); }
+
+    /**
+     *  @brief Adds `count` vectors, stored one after another, in parallel, see `index_gt::add_batch_deterministic`.
+     *         The index only depends on the vectors, not on the threads, as long as the batches are as long as
+     *         `deterministic_batch_size` says. `executor.size()` threads must be reserved with `reserve`.
+     */
+    template <typename executor_at> add_result_t add_batch_deterministic(vector_key_t const* keys, f16_t const* vectors, std::size_t count, executor_at&& executor) { return add_batch_deterministic_(keys, vectors, count, executor, casts_.from.f16); }
+    template <typename executor_at> add_result_t add_batch_deterministic(vector_key_t const* keys, bf16_t const* vectors, std::size_t count, executor_at&& executor) { return add_batch_deterministic_(keys, vectors, count, executor, casts_.from.bf16); }
+    template <typename executor_at> add_result_t add_batch_deterministic(vector_key_t const* keys, f32_t const* vectors, std::size_t count, executor_at&& executor) { return add_batch_deterministic_(keys, vectors, count, executor, casts_.from.f32); }
+    template <typename executor_at> add_result_t add_batch_deterministic(vector_key_t const* keys, f64_t const* vectors, std::size_t count, executor_at&& executor) { return add_batch_deterministic_(keys, vectors, count, executor, casts_.from.f64); }
+
     /**
      *  @brief  Allocates the vectors lookup array and all vector storage in one contiguous block.
      *          Call this after loading an index with @c exclude_vectors = true,
@@ -2104,6 +2117,47 @@ class index_dense_gt {
         return reuse_node //
                    ? typed_->update(typed_->iterator_at(free_slot), key, vector_data, metric, update_config, on_success)
                    : typed_->add(key, vector_data, metric, update_config, on_success);
+    }
+
+    template <typename scalar_at, typename executor_at>
+    add_result_t add_batch_deterministic_(                                  //
+        vector_key_t const* keys, scalar_at const* vectors, std::size_t count, //
+        executor_at&& executor, cast_punned_t const& cast) {
+
+        if (free_keys_.size())
+            return add_result_t{}.failed("Batch insertion into an index with removed entries is not supported");
+        if (!multi() && config().enable_key_lookups)
+            for (std::size_t i = 0; i != count; ++i)
+                if (contains(keys[i]))
+                    return add_result_t{}.failed("Duplicate keys not allowed in high-level wrappers");
+
+        std::size_t const old_size = typed_->size();
+        std::size_t const dims = dimensions();
+        std::size_t const bytes_per_vector = metric_.bytes_per_vector();
+
+        // Called sequentially for every new node, in the order of the entries: cast and store the vector.
+        auto on_success = [&](member_ref_t member) {
+            std::size_t const i = member.slot - old_size;
+            byte_t const* input = reinterpret_cast<byte_t const*>(vectors + i * dims);
+            byte_t* stored = vectors_tape_allocator_.allocate(bytes_per_vector);
+            if (!cast(input, dims, stored))
+                std::memcpy(stored, input, bytes_per_vector);
+            vectors_lookup_[member.slot] = stored;
+            if (config_.enable_key_lookups) {
+                unique_lock_t slot_lock(slot_lookup_mutex_);
+                slot_lookup_.try_emplace(key_and_slot_t{member.key, static_cast<compressed_slot_t>(member.slot)});
+            }
+        };
+
+        index_update_config_t update_config;
+        update_config.expansion = config_.expansion_add;
+
+        metric_proxy_t metric{*this};
+        return typed_->add_batch_deterministic(                                           //
+            count,                                                                       //
+            [&](std::size_t i) { return keys[i]; },                                      //
+            [&](std::size_t i) -> byte_t const* { return vectors_lookup_[old_size + i]; }, //
+            metric, executor, update_config, on_success);
     }
 
     template <typename scalar_at, typename predicate_at>
