@@ -2126,10 +2126,20 @@ class index_dense_gt {
 
         if (free_keys_.size())
             return add_result_t{}.failed("Batch insertion into an index with removed entries is not supported");
-        if (!multi() && config().enable_key_lookups)
+        if (!multi() && config().enable_key_lookups) {
             for (std::size_t i = 0; i != count; ++i)
                 if (contains(keys[i]))
                     return add_result_t{}.failed("Duplicate keys not allowed in high-level wrappers");
+
+            // Sequential `add` would also reject a key repeated within the batch.
+            buffer_gt<vector_key_t> sorted_keys(count);
+            if (count && !sorted_keys)
+                return add_result_t{}.failed("Out of memory!");
+            std::copy(keys, keys + count, sorted_keys.data());
+            std::sort(sorted_keys.data(), sorted_keys.data() + count);
+            if (std::adjacent_find(sorted_keys.data(), sorted_keys.data() + count) != sorted_keys.data() + count)
+                return add_result_t{}.failed("Duplicate keys not allowed in high-level wrappers");
+        }
 
         std::size_t const old_size = typed_->size();
         std::size_t const dims = dimensions();
