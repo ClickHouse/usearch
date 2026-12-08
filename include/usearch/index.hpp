@@ -2911,6 +2911,227 @@ class index_gt {
     }
 
     /**
+     *  @brief  The number of entries in the next batch of `add_batch_deterministic`, given the current size of the index.
+     *
+     *  Entries of the same batch can not link to each other directly, so a batch is kept small relative to the index.
+     *  It depends only on the size of the index, so the batches do not depend on how the caller splits the entries.
+     */
+    static std::size_t deterministic_batch_size(  //
+        std::size_t current_size, std::size_t max_batch_size = 1024, std::size_t size_to_batch_ratio = 32) noexcept {
+        if (!current_size)
+            return 1;
+        return (std::max)(std::size_t(1), (std::min)(current_size / size_to_batch_ratio, max_batch_size));
+    }
+
+    /**
+     *  @brief  Inserts a batch of entries in parallel. The resulting graph depends only on the graph before the call and on
+     *          the entries of the batch: not on the number of threads of the executor, nor on the timing of the threads.
+     *
+     *  1. Sequentially, the nodes are allocated in the order of the entries. The level of a node is a hash of its slot.
+     *  2. In parallel, every new node searches the graph as it was before the batch and links to its closest nodes.
+     *     This phase only reads the old nodes, and only writes the neighbors of the new node itself.
+     *  3. In parallel, the reverse links are added. Each old node gets all its new neighbors at once, from a single task,
+     *     in the order of their slots, and is refined once.
+     *  4. Sequentially, the entry point is updated.
+     *
+     *  Not thread-safe: no other insertions may run at the same time. `executor.size()` contexts must be reserved.
+     *  The first entry of an empty index must be added alone, see `deterministic_batch_size`.
+     *
+     *  @param[in] get_key Returns the key of the i-th entry.
+     *  @param[in] get_value Returns the value of the i-th entry, as passed to `metric`.
+     *  @param[in] executor Thread pool with `size()` and `fixed(tasks, function(thread, task))`.
+     */
+    template <                                                                       //
+        typename get_key_at, typename get_value_at, typename metric_at, typename executor_at, //
+        typename callback_at = dummy_callback_t, typename prefetch_at = dummy_prefetch_t>     //
+    add_result_t add_batch_deterministic(                                            //
+        std::size_t count, get_key_at&& get_key, get_value_at&& get_value,           //
+        metric_at&& metric, executor_at&& executor,                                  //
+        index_update_config_t config = {},                                           //
+        callback_at&& callback = callback_at{},                                      //
+        prefetch_at&& prefetch = prefetch_at{}) usearch_noexcept_m {
+
+        add_result_t result;
+        if (is_immutable())
+            return result.failed("Can't add to an immutable index");
+
+        std::size_t const old_size = nodes_count_.load();
+        result.new_size = old_size;
+        if (!count)
+            return result;
+        if (!old_size && count != 1)
+            return result.failed("The first entry of an empty index must be added alone");
+        if (old_size + count > nodes_capacity_.load())
+            return result.failed("Reserve capacity ahead of insertions!");
+        std::size_t const threads = executor.size();
+        if (!threads || threads > contexts_.size())
+            return result.failed("Reserve a context for every thread of the executor");
+
+        // Phase 1: allocate the nodes, in the order of the entries.
+        for (std::size_t i = 0; i != count; ++i) {
+            std::size_t const slot = old_size + i;
+            node_t node = node_make_(get_key(i), choose_level_for_slot_(slot));
+            if (!node) {
+                for (std::size_t j = old_size; j != slot; ++j)
+                    node_free_(j);
+                return result.failed("Out of memory!");
+            }
+            nodes_[slot] = node;
+        }
+        nodes_count_ = old_size + count;
+        result.new_size = old_size + count;
+        result.slot = static_cast<compressed_slot_t>(old_size);
+        for (std::size_t i = 0; i != count; ++i)
+            callback(at(static_cast<compressed_slot_t>(old_size + i)));
+
+        if (!old_size) {
+            entry_slot_ = 0;
+            max_level_ = node_at_(0).level();
+            return result;
+        }
+
+        std::size_t distances_before = 0, visits_before = 0;
+        for (std::size_t thread = 0; thread != threads; ++thread) {
+            context_t const& context = contexts_[thread];
+            distances_before += context.computed_distances + context.computed_distances_in_refines +
+                                context.computed_distances_in_reverse_refines;
+            visits_before += context.iteration_cycles;
+        }
+
+        level_t const max_level_copy = max_level_;
+        compressed_slot_t const entry_slot_copy = static_cast<compressed_slot_t>(entry_slot_);
+        std::atomic<bool> failed{false};
+
+        // Phase 2: links from the new nodes to the old ones. The old nodes are not modified, so they need no locks.
+        executor.fixed(count, [&](std::size_t thread, std::size_t i) {
+            if (failed.load(std::memory_order_relaxed))
+                return;
+            context_t& context = contexts_[thread];
+            compressed_slot_t const new_slot = static_cast<compressed_slot_t>(old_size + i);
+            node_t new_node = node_at_(new_slot);
+            level_t const new_level = new_node.level();
+            auto&& value = get_value(i);
+
+            compressed_slot_t closest_slot = search_for_one_( //
+                value, metric, prefetch, entry_slot_copy, max_level_copy, new_level, context, false);
+            for (level_t level = (std::min)(new_level, max_level_copy); level >= 0; --level) {
+                if (!search_to_insert_(value, metric, prefetch, closest_slot, level, config.expansion, context, false)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                neighbors_(new_node, level).clear();
+                candidates_view_t closest_view = form_links_to_closest_(metric, new_slot, level, context);
+                closest_slot = closest_view[0].slot;
+            }
+        });
+        if (failed)
+            return result.failed("Out of memory!");
+
+        // Phase 3: reverse links. Collect (old node, level, new node) and sort them, so that each old node is handled by a
+        // single task, which sees its new neighbors in the order of their slots.
+        struct reverse_link_t {
+            compressed_slot_t target;
+            level_t level;
+            compressed_slot_t source;
+        };
+        std::size_t links_count = 0;
+        for (std::size_t i = 0; i != count; ++i) {
+            node_t new_node = node_at_(old_size + i);
+            for (level_t level = (std::min)(static_cast<level_t>(new_node.level()), max_level_copy); level >= 0; --level)
+                links_count += neighbors_(new_node, level).size();
+        }
+        using reverse_links_allocator_t = typename dynamic_allocator_traits_t::template rebind_alloc<reverse_link_t>;
+        using offsets_allocator_t = typename dynamic_allocator_traits_t::template rebind_alloc<std::size_t>;
+        buffer_gt<reverse_link_t, reverse_links_allocator_t> links(links_count);
+        if (links_count && !links)
+            return result.failed("Out of memory!");
+        std::size_t link_idx = 0;
+        for (std::size_t i = 0; i != count; ++i) {
+            compressed_slot_t const new_slot = static_cast<compressed_slot_t>(old_size + i);
+            node_t new_node = node_at_(new_slot);
+            for (level_t level = (std::min)(static_cast<level_t>(new_node.level()), max_level_copy); level >= 0; --level)
+                for (compressed_slot_t target : neighbors_(new_node, level))
+                    links[link_idx++] = reverse_link_t{target, level, new_slot};
+        }
+        std::sort(links.data(), links.data() + links_count, [](reverse_link_t const& a, reverse_link_t const& b) {
+            if (a.target != b.target)
+                return a.target < b.target;
+            if (a.level != b.level)
+                return a.level < b.level;
+            return a.source < b.source;
+        });
+        std::size_t groups_count = 0;
+        for (std::size_t k = 0; k != links_count; ++k)
+            if (!k || links[k].target != links[k - 1].target || links[k].level != links[k - 1].level)
+                ++groups_count;
+        buffer_gt<std::size_t, offsets_allocator_t> group_starts(groups_count + 1);
+        if (!group_starts)
+            return result.failed("Out of memory!");
+        for (std::size_t k = 0, g = 0; k != links_count; ++k)
+            if (!k || links[k].target != links[k - 1].target || links[k].level != links[k - 1].level)
+                group_starts[g++] = k;
+        group_starts[groups_count] = links_count;
+
+        executor.fixed(groups_count, [&](std::size_t thread, std::size_t group) {
+            if (failed.load(std::memory_order_relaxed))
+                return;
+            context_t& context = contexts_[thread];
+            std::size_t const begin = group_starts[group], end = group_starts[group + 1];
+            compressed_slot_t const close_slot = links[begin].target;
+            level_t const level = links[begin].level;
+            neighbors_ref_t close_header = neighbors_(node_at_(close_slot), level);
+            std::size_t const connectivity_max = level ? config_.connectivity : config_.connectivity_base;
+
+            if (close_header.size() + (end - begin) <= connectivity_max) {
+                for (std::size_t k = begin; k != end; ++k)
+                    close_header.push_back(links[k].source);
+                return;
+            }
+
+            top_candidates_t& top = context.top_for_refine;
+            top.clear();
+            if (!top.reserve(close_header.size() + (end - begin))) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            for (compressed_slot_t successor_slot : close_header)
+                top.insert_reserved(
+                    {context.measure(citerator_at(close_slot), citerator_at(successor_slot), metric), successor_slot});
+            for (std::size_t k = begin; k != end; ++k)
+                top.insert_reserved(
+                    {context.measure(citerator_at(close_slot), citerator_at(links[k].source), metric), links[k].source});
+
+            close_header.clear();
+            candidates_view_t top_view =
+                refine_(metric, connectivity_max, top, context, context.computed_distances_in_reverse_refines);
+            for (std::size_t idx = 0; idx != top_view.size(); idx++)
+                close_header.push_back(top_view[idx].slot);
+        });
+        if (failed)
+            return result.failed("Out of memory!");
+
+        // Phase 4: the entry point is the first node of the highest level.
+        for (std::size_t i = 0; i != count; ++i) {
+            level_t const level = node_at_(old_size + i).level();
+            if (level > max_level_) {
+                max_level_ = level;
+                entry_slot_ = old_size + i;
+            }
+        }
+
+        std::size_t distances_after = 0, visits_after = 0;
+        for (std::size_t thread = 0; thread != threads; ++thread) {
+            context_t const& context = contexts_[thread];
+            distances_after += context.computed_distances + context.computed_distances_in_refines +
+                               context.computed_distances_in_reverse_refines;
+            visits_after += context.iteration_cycles;
+        }
+        result.computed_distances = distances_after - distances_before;
+        result.visited_members = visits_after - visits_before;
+        return result;
+    }
+
+    /**
      *  @brief  Update an existing entry. Thread-safe. Supports @b heterogeneous lookups.
      *
      *  ! It's assumed that different threads aren't updating the same entry at the same time.
@@ -3945,6 +4166,17 @@ class index_gt {
         }
     }
 
+    /// A random level, as `choose_random_level_`, but derived from the slot (SplitMix64), so it is the same in every run.
+    level_t choose_level_for_slot_(std::size_t slot) const noexcept {
+        std::uint64_t z = static_cast<std::uint64_t>(slot) + 0x9E3779B97F4A7C15ull;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z = z ^ (z >> 31);
+        // Uniform in (0, 1], so the logarithm is finite.
+        double const uniform = (static_cast<double>(z >> 11) + 1.0) * (1.0 / 9007199254740992.0);
+        return static_cast<level_t>(-std::log(uniform) * pre_.inverse_log_connectivity);
+    }
+
     level_t choose_random_level_(std::default_random_engine& level_generator) const noexcept {
         std::uniform_real_distribution<double> distribution(0.0, 1.0);
         double r = -std::log(distribution(level_generator)) * pre_.inverse_log_connectivity;
@@ -4016,7 +4248,8 @@ class index_gt {
     template <typename value_at, typename metric_at, typename prefetch_at = dummy_prefetch_t>
     compressed_slot_t search_for_one_(                                //
         value_at&& query, metric_at&& metric, prefetch_at&& prefetch, //
-        compressed_slot_t closest_slot, level_t begin_level, level_t end_level, context_t& context) const noexcept {
+        compressed_slot_t closest_slot, level_t begin_level, level_t end_level, context_t& context,
+        bool lock_nodes = true) const noexcept {
 
         visits_hash_set_t& visits = context.visits;
         visits.clear();
@@ -4025,7 +4258,7 @@ class index_gt {
         if (!is_dummy<prefetch_at>())
             prefetch(citerator_at(closest_slot), citerator_at(closest_slot) + 1);
 
-        bool const need_lock = !is_immutable();
+        bool const need_lock = lock_nodes && !is_immutable();
         distance_t closest_dist = context.measure(query, citerator_at(closest_slot), metric);
         for (level_t level = begin_level; level > end_level; --level) {
             bool changed;
@@ -4064,7 +4297,8 @@ class index_gt {
     template <typename value_at, typename metric_at, typename prefetch_at = dummy_prefetch_t>
     bool search_to_insert_(                                           //
         value_at&& query, metric_at&& metric, prefetch_at&& prefetch, //
-        compressed_slot_t start_slot, level_t level, std::size_t top_limit, context_t& context) noexcept {
+        compressed_slot_t start_slot, level_t level, std::size_t top_limit, context_t& context,
+        bool lock_nodes = true) noexcept {
 
         visits_hash_set_t& visits = context.visits;
         next_candidates_t& next = context.next_candidates; // pop min, push
@@ -4103,7 +4337,7 @@ class index_gt {
 
             compressed_slot_t candidate_slot = candidacy.slot;
             node_t candidate_ref = node_at_(candidate_slot);
-            node_lock_t candidate_lock = node_lock_(candidate_slot);
+            optional_node_lock_t candidate_lock = optional_node_lock_(candidate_slot, lock_nodes);
             neighbors_ref_t candidate_neighbors = neighbors_(candidate_ref, level);
 
             // Optional prefetching
