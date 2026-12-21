@@ -3389,6 +3389,10 @@ class index_gt {
         for (std::size_t i = 0; i != header.size; ++i)
             if (levels[i] < 0 || levels[i] == (std::numeric_limits<level_t>::max)())
                 return result.failed("File is corrupted: node level is out of range");
+        // A list counts at most `neighbors_count_t` entries, and this bound keeps `node_bytes_` from overflowing
+        if (header.connectivity > (std::numeric_limits<neighbors_count_t>::max)() ||
+            header.connectivity_base > (std::numeric_limits<neighbors_count_t>::max)())
+            return result.failed("File is corrupted: connectivity exceeds the neighbors count range");
 
         // Submit metadata
         config_.connectivity = header.connectivity;
