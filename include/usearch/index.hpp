@@ -3379,6 +3379,21 @@ class index_gt {
         if (!input(levels, header.size * sizeof(level_t)))
             return result.failed("Failed to pull nodes levels from the stream");
 
+        // Every search starts at the entry slot and descends from the max level
+        if (header.entry_slot >= header.size)
+            return result.failed("File is corrupted: entry slot exceeds node count");
+        level_t const entry_level = levels[static_cast<std::size_t>(header.entry_slot)];
+        if (entry_level < 0 || header.max_level > static_cast<std::uint64_t>(entry_level))
+            return result.failed("File is corrupted: max level exceeds entry node level");
+        // `stats()` iterates up to `node.level()` inclusive with a `level_t` counter
+        for (std::size_t i = 0; i != header.size; ++i)
+            if (levels[i] < 0 || levels[i] == (std::numeric_limits<level_t>::max)())
+                return result.failed("File is corrupted: node level is out of range");
+        // A list counts at most `neighbors_count_t` entries, and this bound keeps `node_bytes_` from overflowing
+        if (header.connectivity > (std::numeric_limits<neighbors_count_t>::max)() ||
+            header.connectivity_base > (std::numeric_limits<neighbors_count_t>::max)())
+            return result.failed("File is corrupted: connectivity exceeds the neighbors count range");
+
         // Submit metadata
         config_.connectivity = header.connectivity;
         config_.connectivity_base = header.connectivity_base;
@@ -3395,18 +3410,45 @@ class index_gt {
             reset();
             return result.failed("Out of memory");
         }
-        nodes_count_ = header.size;
         max_level_ = static_cast<level_t>(header.max_level);
         entry_slot_ = static_cast<compressed_slot_t>(header.entry_slot);
 
-        // Load the nodes
+        // Load the nodes. `nodes_count_` counts only the stored ones, which are the ones `reset()` frees.
         for (std::size_t i = 0; i != header.size; ++i) {
             span_bytes_t node_bytes = node_malloc_(levels[i]);
+            if (!node_bytes) {
+                reset();
+                return result.failed("Out of memory");
+            }
             if (!input(node_bytes.data(), node_bytes.size())) {
+                tape_allocator_.deallocate(node_bytes.data(), node_bytes.size());
                 reset();
                 return result.failed("Failed to pull nodes from the stream");
             }
-            nodes_[i] = node_t{node_bytes.data()};
+            // The search uses neighbor slots as indexes, and enters a neighbor on the level it was linked on
+            node_t node{node_bytes.data()};
+            char const* corruption = static_cast<level_t>(node.level()) != levels[i]
+                                         ? "File is corrupted: node level does not match the levels list"
+                                         : nullptr;
+            for (level_t level = 0; !corruption && level <= levels[i]; ++level) {
+                neighbors_ref_t neighbors = neighbors_(node, level);
+                if (neighbors.size() > (level ? config_.connectivity : config_.connectivity_base))
+                    corruption = "File is corrupted: neighbors count exceeds connectivity";
+                for (std::size_t j = 0; !corruption && j != neighbors.size(); ++j) {
+                    std::size_t slot = neighbors[j];
+                    if (slot >= header.size)
+                        corruption = "File is corrupted: neighbor slot exceeds node count";
+                    else if (level && levels[slot] < level)
+                        corruption = "File is corrupted: neighbor is not on the level";
+                }
+            }
+            if (corruption) {
+                tape_allocator_.deallocate(node_bytes.data(), node_bytes.size());
+                reset();
+                return result.failed(corruption);
+            }
+            nodes_[i] = node;
+            nodes_count_ = i + 1;
             if (!progress(i + 1, header.size))
                 return result.failed("Terminated by user");
         }
