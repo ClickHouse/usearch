@@ -391,6 +391,22 @@ template <typename scalar_at, typename allocator_at = std::allocator<scalar_at>>
         return exchange(data_, nullptr);
     }
 
+    /**
+     *  @brief  Grows geometrically towards `limit` elements, keeping the old ones.
+     *          Allows allocating in step with the data read, when `limit` comes from an untrusted file.
+     *  @return `true` on success, `false` on memory allocation errors.
+     */
+    bool grow_towards(std::size_t limit) noexcept {
+        static_assert(std::is_trivially_copyable<scalar_at>::value, "Elements are moved with `memcpy`");
+        buffer_gt grown((std::min)(limit, (std::max<std::size_t>)(size_ * 2, 4096)));
+        if (!grown)
+            return false;
+        if (size_)
+            std::memcpy(grown.data_, data_, size_ * sizeof(scalar_at));
+        *this = std::move(grown);
+        return true;
+    }
+
     buffer_gt(buffer_gt const&) = delete;
     buffer_gt& operator=(buffer_gt const&) = delete;
 
@@ -3373,11 +3389,14 @@ class index_gt {
 
         // Allocate some dynamic memory to read all the levels
         using levels_allocator_t = typename dynamic_allocator_traits_t::template rebind_alloc<level_t>;
-        buffer_gt<level_t, levels_allocator_t> levels(header.size);
-        if (!levels)
-            return result.failed("Out of memory");
-        if (!input(levels, header.size * sizeof(level_t)))
-            return result.failed("Failed to pull nodes levels from the stream");
+        buffer_gt<level_t, levels_allocator_t> levels;
+        while (levels.size() != header.size) {
+            std::size_t const pulled = levels.size();
+            if (!levels.grow_towards(header.size))
+                return result.failed("Out of memory");
+            if (!input(levels.data() + pulled, (levels.size() - pulled) * sizeof(level_t)))
+                return result.failed("Failed to pull nodes levels from the stream");
+        }
 
         // Every search starts at the entry slot and descends from the max level
         if (header.entry_slot >= header.size)
@@ -3406,10 +3425,6 @@ class index_gt {
         limits.members = header.size;
         limits.threads_add = (std::max<std::size_t>)(1, old_limits.threads_add);
         limits.threads_search = (std::max<std::size_t>)(1, old_limits.threads_search);
-        if (!reserve(limits)) {
-            reset();
-            return result.failed("Out of memory");
-        }
         max_level_ = static_cast<level_t>(header.max_level);
         entry_slot_ = static_cast<compressed_slot_t>(header.entry_slot);
 
@@ -3424,6 +3439,13 @@ class index_gt {
                 tape_allocator_.deallocate(node_bytes.data(), node_bytes.size());
                 reset();
                 return result.failed("Failed to pull nodes from the stream");
+            }
+            // Every thread gets a buffer of `connectivity_base` candidates. The first node has as many slots,
+            // so by now the stream has delivered that much data.
+            if (i == 0 && !reserve(limits)) {
+                tape_allocator_.deallocate(node_bytes.data(), node_bytes.size());
+                reset();
+                return result.failed("Out of memory");
             }
             // The search uses neighbor slots as indexes, and enters a neighbor on the level it was linked on
             node_t node{node_bytes.data()};

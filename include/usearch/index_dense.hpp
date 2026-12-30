@@ -1138,11 +1138,12 @@ class index_dense_gt {
                 matrix_rows = dimensions[0];
                 matrix_cols = dimensions[1];
             }
+            if (matrix_rows && !matrix_cols)
+                return result.failed("File is corrupted: stored vectors are empty");
             // Load the vectors one after another
-            vectors_lookup_ = vectors_lookup_t(matrix_rows);
-            if (!vectors_lookup_)
-                return result.failed("Failed to allocate memory to address vectors");
             for (std::uint64_t slot = 0; slot != matrix_rows; ++slot) {
+                if (slot == vectors_lookup_.size() && !vectors_lookup_.grow_towards(matrix_rows))
+                    return result.failed("Failed to allocate memory to address vectors");
                 byte_t* vector = vectors_tape_allocator_.allocate(matrix_cols);
                 if (!vector)
                     return result.failed("Failed to allocate memory for the vectors");
@@ -1175,12 +1176,16 @@ class index_dense_gt {
             if (head.kind_compressed_slot != unum::usearch::scalar_kind<compressed_slot_t>())
                 return result.failed("Slot type doesn't match, consider rebuilding");
 
+            if (misaligned_load<std::uint8_t>(head.multi.ptr()) > 1)
+                return result.failed("File is corrupted: the multi flag is not a boolean");
             config_.multi = head.multi;
             metric_ = metric_t::builtin(head.dimensions, head.kind_metric, head.kind_scalar);
             if (!metric_)
                 return result.failed("File is corrupted: unknown metric or scalar kind");
-            // The metric reads `bytes_per_vector()` bytes of every stored vector
-            if (!config.exclude_vectors && matrix_cols != metric_.bytes_per_vector())
+            // The metric reads `bytes_per_vector()` bytes of every stored vector.
+            // It wraps for huge dimensions, but a scalar takes at least one bit.
+            if (!config.exclude_vectors &&
+                (head.dimensions / CHAR_BIT > matrix_cols || matrix_cols != metric_.bytes_per_vector()))
                 return result.failed("File is corrupted: vector size does not match the dimensions");
             // available_threads_.size() will be updated to old_limits.threads() later in this
             // method, so use that as the number of threads to prepare for.
