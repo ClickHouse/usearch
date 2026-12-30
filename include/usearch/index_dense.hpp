@@ -1144,6 +1144,8 @@ class index_dense_gt {
                 return result.failed("Failed to allocate memory to address vectors");
             for (std::uint64_t slot = 0; slot != matrix_rows; ++slot) {
                 byte_t* vector = vectors_tape_allocator_.allocate(matrix_cols);
+                if (!vector)
+                    return result.failed("Failed to allocate memory for the vectors");
                 if (!input(vector, matrix_cols))
                     return result.failed("Failed to read vectors");
                 vectors_lookup_[slot] = vector;
@@ -1175,6 +1177,11 @@ class index_dense_gt {
 
             config_.multi = head.multi;
             metric_ = metric_t::builtin(head.dimensions, head.kind_metric, head.kind_scalar);
+            if (!metric_)
+                return result.failed("File is corrupted: unknown metric or scalar kind");
+            // The metric reads `bytes_per_vector()` bytes of every stored vector
+            if (!config.exclude_vectors && matrix_cols != metric_.bytes_per_vector())
+                return result.failed("File is corrupted: vector size does not match the dimensions");
             // available_threads_.size() will be updated to old_limits.threads() later in this
             // method, so use that as the number of threads to prepare for.
             cast_buffer_ = cast_buffer_t(old_limits.threads() * metric_.bytes_per_vector());
